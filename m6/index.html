@@ -3161,7 +3161,18 @@ var EXPERIMENTS = (function () {
 
   /* ------------------------------------------------------------- renderer */
   var canvas = document.getElementById('lab');
-  var renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: false });
+  var renderer = (function () {
+    try {
+      return new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: false });
+    } catch (err) {
+      /* a device that cannot make a WebGL context must not lose the rest of the paper */
+      window.__lab3dFailed = true;
+      var noop = function () {};
+      var stub = { domElement: canvas, getContext: function () { return null; }, info: { render: {}, memory: {} }, capabilities: {}, shadowMap: {}, state: {}, dispose: noop };
+      return new Proxy(stub, { get: function (t, k) { return (k in t) ? t[k] : noop; }, set: function (t, k, v) { t[k] = v; return true; } });
+    }
+  })();
+  var NO3D = !!window.__lab3dFailed;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.outputEncoding = THREE.sRGBEncoding;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -3365,6 +3376,17 @@ var EXPERIMENTS = (function () {
           state.chipDrag = null; b.style.opacity = '';
         }
       });
+      if (NO3D) {
+        /* flat mode: tap a name, then tap the figure it belongs to */
+        b.addEventListener('click', function () {
+          if (state.station !== 'identify' || b.classList.contains('gone')) return;
+          if (flatSel && flatSel.chip === b) { b.style.outline = ''; flatSel = null; return; }
+          if (flatSel && flatSel.chip) flatSel.chip.style.outline = '';
+          flatSel = { chip: b, id: c.id };
+          b.style.outline = '2px solid #b08a3e';
+          toast('Now tap the figure it belongs to.');
+        });
+      }
       chipsEl.appendChild(b);
     });
   }
@@ -3397,24 +3419,98 @@ var EXPERIMENTS = (function () {
     }
   }
 
-  function dropChip(chipEl, id, cx, cy) {
-    var it = itemAt(cx, cy);
-    if (!it) { toast('Drop the name on one of the figures.'); return; }
-    if (it.id === id) {
-      it.done = true;
+  function markNamed(it, chipEl) {
+    it.done = true;
+    if (it.plaque && it.plaque.material) {
       it.plaque.visible = true;
       it.plaque.material.opacity = 0;
       it.plaque.material.transparent = true;
       it.plaqueAnim = 0.01;
-      chipEl.classList.add('gone');
-      state.named++;
-      toast('Right - ' + it.name.split(' (')[0] + '.');
-      updateMid();
-      if (state.named === items.length) {
-        nextBtn.disabled = false;
-        stepText.textContent = 'All four named. Next: the experiment.';
-        toast('All four named.');
+    }
+    if (chipEl) chipEl.classList.add('gone');
+    state.named++;
+    toast('Right - ' + it.name.split(' (')[0] + '.');
+    updateMid();
+    if (state.named === items.length) {
+      nextBtn.disabled = false;
+      stepText.textContent = 'All four named. Next: the experiment.';
+      toast('All four named.');
+    }
+  }
+
+  function dropChip(chipEl, id, cx, cy) {
+    var it = itemAt(cx, cy);
+    if (!it) { toast('Drop the name on one of the figures.'); return; }
+    if (it.id === id) markNamed(it, chipEl);
+    else toast('Not that one. Try another figure.');
+  }
+
+  /* ------------------------------------------------------- flat fallback */
+  var flatGrid = null, flatMsg = null, flatSel = null, flatLabels = {};
+
+  function buildFlatStage() {
+    var stage = document.getElementById('stageCard');
+    if (!stage) return;
+    if (canvas) canvas.style.display = 'none';
+    var hud = stage.querySelector('.hud');
+    if (hud) hud.style.display = 'none';
+
+    flatMsg = document.createElement('p');
+    flatMsg.id = 'flatMsg';
+    flatMsg.style.cssText = 'margin:2px 2px 10px;font-size:13px;line-height:1.45;color:#2f2a22';
+    flatMsg.textContent = 'The 3D view could not open on this device, so the figures are shown flat. You can still finish the question.';
+    stage.insertBefore(flatMsg, toastEl);
+
+    flatGrid = document.createElement('div');
+    flatGrid.id = 'flatGrid';
+    flatGrid.className = 'figblanks';
+    flatGrid.style.cssText = 'grid-template-columns:1fr 1fr;gap:10px 12px';
+    items.forEach(function (it, i) {
+      var q = MODEL.q1[i] || {};
+      var cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'fb';
+      cell.dataset.id = it.id;
+      cell.style.cssText = 'appearance:none;text-align:left;border:1px solid #e0d6c8;background:#fff;border-radius:12px;padding:6px;width:100%;font:inherit';
+      if (q.img) {
+        var im = document.createElement('img');
+        im.src = q.img;
+        im.alt = '';
+        im.style.cssText = 'display:block;width:100%;height:auto;border-radius:9px;background:#fdfbf7';
+        cell.appendChild(im);
       }
+      var cap = document.createElement('div');
+      cap.className = 'cap';
+      cap.textContent = 'Figure (' + (i + 1) + ')';
+      cell.appendChild(cap);
+      var lab = document.createElement('div');
+      lab.style.cssText = 'font-size:13px;font-weight:700;line-height:1.3;color:#2f2a22;margin-top:2px';
+      cell.appendChild(lab);
+      flatLabels[it.id] = { cell: cell, label: lab };
+      cell.addEventListener('click', function () { flatAssign(it); });
+      flatGrid.appendChild(cell);
+    });
+    stage.insertBefore(flatGrid, toastEl);
+
+    if (toastEl) toastEl.style.cssText = 'position:static;left:auto;transform:none;bottom:auto;margin:10px auto 0;max-width:100%;text-align:center';
+
+    /* the drag hint would be wrong in flat mode: names are tapped, not dragged */
+    var hintEl = document.getElementById('chipsHint');
+    if (hintEl) hintEl.textContent = 'Tap a name, then tap the figure it belongs to. Four figures, four names.';
+  }
+
+  function flatAssign(it) {
+    if (state.station !== 'identify') return;
+    if (!flatSel) { toast('Tap a name first, then tap the figure it belongs to.'); return; }
+    if (it.done) { toast('That figure is already named.'); return; }
+    if (it.id === flatSel.id) {
+      var sel = flatSel;
+      flatSel = null;
+      if (flatLabels[it.id]) {
+        flatLabels[it.id].label.textContent = it.name;
+        flatLabels[it.id].cell.style.borderColor = '#b08a3e';
+      }
+      markNamed(it, sel.chip);
     } else {
       toast('Not that one. Try another figure.');
     }
@@ -3538,7 +3634,7 @@ var EXPERIMENTS = (function () {
 
     renderer.render(scene, camera);
   }
-  animate();
+  if (!NO3D) animate();
 
   /* ------------------------------------------------------------------ flow */
   var questionCard = document.getElementById('questionCard');
@@ -3558,8 +3654,22 @@ var EXPERIMENTS = (function () {
     chipsCard.classList.add('hidden');
     nextBtn.disabled = true;
     nextBtn.textContent = 'Go to the question';
-    startExperiment();
-    moveCamera(camB);
+    if (NO3D) {
+      if (flatGrid) flatGrid.style.display = 'none';
+      if (flatMsg) {
+        flatMsg.textContent = 'The 3D experiment cannot run on this device. Read the activity in the card above, then answer the question in writing.';
+        flatMsg.style.display = 'block';
+      }
+      ['obs1', 'obs2', 'obs3', 'obs4', 'concl'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.classList.remove('hidden');
+      });
+      if (obsBlock) obsBlock.classList.remove('hidden');
+      nextBtn.disabled = false;
+    } else {
+      startExperiment();
+      moveCamera(camB);
+    }
     updateMid();
   }
 
@@ -3597,6 +3707,7 @@ var EXPERIMENTS = (function () {
 
   buildChips();
   updateMid();
+  if (NO3D) buildFlatStage();
 
   /* the question paper carries the figures it asks about */
   Array.prototype.forEach.call(document.querySelectorAll('#questionCard .fbi'), function (im, i) {
